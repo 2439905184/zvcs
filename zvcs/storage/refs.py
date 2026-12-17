@@ -31,10 +31,16 @@ def tag_ref(name: str) -> str:
 
 
 def resolve_commit_ref(repo: Repository, db: RepoDB, name: str) -> str:
-    # Accept full commit hash, branch name, tag name, or full ref.
+    # Accept full commit hash, branch name, tag name, full ref, or HEAD.
     name = name.strip()
     if not name:
         raise RefNotFoundError("Empty ref")
+
+    if name.upper() == "HEAD":
+        commit_id = get_head_commit_id(repo, db)
+        if not commit_id:
+            raise RefNotFoundError("HEAD does not point to a commit yet")
+        return commit_id
 
     # Full ref
     ref = db.get_ref(name)

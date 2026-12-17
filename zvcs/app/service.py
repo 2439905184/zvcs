@@ -13,7 +13,7 @@ from ..domain.errors import (
     RepoAlreadyExistsError,
     RepoNotFoundError,
 )
-from ..domain.hash import commit_id_for, hash_file, manifest_id_for_entries, sha256_bytes
+from ..domain.hash import commit_id_for, hash_file, manifest_id_for_entries
 from ..domain.ignore import IgnoreMatcher
 from ..domain.models import CommitRecord, ManifestEntry, RefRecord
 from ..storage.blob_store import BlobStore
@@ -155,8 +155,7 @@ class ZVCS:
                 rel = self.repo.relpath(f)
                 blob_hash, size = hash_file(f)
                 if not db.has_blob(blob_hash):
-                    data = f.read_bytes()
-                    loc = self.blobs.put(blob_hash, data)
+                    loc = self.blobs.put_from_file(blob_hash, f, size)
                     db.put_blob(loc, utc_now_iso())
                 st = f.stat()
                 index_entries[rel] = {
@@ -355,8 +354,31 @@ class ZVCS:
         ignore = self._ignore()
         for p in iter_workspace_files(self.repo.paths.root, ignore):
             rel = self.repo.relpath(p)
-            out[rel] = {"__workspace_path__": str(p)}
+            try:
+                size = p.stat().st_size
+            except OSError:
+                size = None
+            out[rel] = {"__workspace_path__": str(p), "size": size}
         return out
+
+    def _read_head_bytes(self, entry: dict, limit: int = 8192) -> bytes:
+        """Read a small prefix for binary detection without loading the whole blob."""
+        if "__workspace_path__" in entry:
+            with open(entry["__workspace_path__"], "rb") as f:
+                return f.read(limit)
+        loc = self._db().get_blob(entry["blob_hash"])
+        if not loc:
+            return b""
+        z, r = self.blobs.open_reader(loc)
+        try:
+            return r.read(limit)
+        finally:
+            r.close()
+            z.close()
+
+    def _is_binary_entry(self, entry: dict) -> bool:
+        head = self._read_head_bytes(entry)
+        return b"\x00" in head
 
     def _load_text_for_map_entry(self, entry: dict) -> tuple[str, bool]:
         if "__workspace_path__" in entry:
@@ -380,18 +402,62 @@ class ZVCS:
             ea = a.get(p)
             eb = b.get(p)
             if ea and eb:
-                if "blob_hash" in ea and "blob_hash" in eb and ea["blob_hash"] == eb["blob_hash"]:
+                a_hash = ea.get("blob_hash")
+                b_hash = eb.get("blob_hash")
+                if a_hash and b_hash and a_hash == b_hash:
                     continue
-            ta, bina = ("", False)
-            tb, binb = ("", False)
-            if ea:
-                ta, bina = self._load_text_for_map_entry(ea)
-            if eb:
-                tb, binb = self._load_text_for_map_entry(eb)
-            if ea and eb and ta == tb and not bina and not binb:
-                continue
+                # Workspace-side entries may not carry a hash; compute lazily (streaming).
+                if a_hash and not b_hash and "__workspace_path__" in eb:
+                    a_size = ea.get("size")
+                    b_size = eb.get("size")
+                    if a_size is None or b_size is None or a_size == b_size:
+                        bh, bsz = hash_file(Path(eb["__workspace_path__"]))
+                        eb = {**eb, "blob_hash": bh, "size": bsz}
+                        if bh == a_hash:
+                            continue
+                elif b_hash and not a_hash and "__workspace_path__" in ea:
+                    a_size = ea.get("size")
+                    b_size = eb.get("size")
+                    if a_size is None or b_size is None or a_size == b_size:
+                        ah, asz = hash_file(Path(ea["__workspace_path__"]))
+                        ea = {**ea, "blob_hash": ah, "size": asz}
+                        if ah == b_hash:
+                            continue
+
+            # Detect binary before loading full content to avoid large memory use.
+            bina = self._is_binary_entry(ea) if ea else False
+            binb = self._is_binary_entry(eb) if eb else False
             if bina or binb:
+                a_hash = (ea or {}).get("blob_hash")
+                b_hash = (eb or {}).get("blob_hash")
+                a_size = (ea or {}).get("size")
+                b_size = (eb or {}).get("size")
+                if "__workspace_path__" in (ea or {}):
+                    wp = Path(ea["__workspace_path__"])
+                    try:
+                        a_size = wp.stat().st_size
+                    except Exception:
+                        pass
+                    if not a_hash:
+                        ah, asz = hash_file(wp)
+                        a_hash, a_size = ah, asz
+                if "__workspace_path__" in (eb or {}):
+                    wp = Path(eb["__workspace_path__"])
+                    try:
+                        b_size = wp.stat().st_size
+                    except Exception:
+                        pass
+                    if not b_hash:
+                        bh, bsz = hash_file(wp)
+                        b_hash, b_size = bh, bsz
                 chunks.append(f"Binary files differ: {p}")
+                chunks.append(f"  {a_name}: {a_hash or '-'} ({a_size} bytes)")
+                chunks.append(f"  {b_name}: {b_hash or '-'} ({b_size} bytes)")
+                continue
+
+            ta, _ = self._load_text_for_map_entry(ea) if ea else ("", False)
+            tb, _ = self._load_text_for_map_entry(eb) if eb else ("", False)
+            if ea and eb and ta == tb:
                 continue
             diff = difflib.unified_diff(
                 ta.splitlines(keepends=True),
@@ -487,12 +553,16 @@ class ZVCS:
             loc = db.get_blob(entry.blob_hash)
             if not loc:
                 raise RefNotFoundError(f"Missing blob object for {path}: {entry.blob_hash}")
-            data = self.blobs.get(loc)
-            if sha256_bytes(data) != entry.blob_hash:
-                raise ValueError(f"Blob hash mismatch for {path}")
             abs_path = self.repo.paths.root / path
-            ensure_dir(abs_path.parent)
-            atomic_write_bytes(abs_path, data)
+            self.blobs.extract_to(loc, abs_path)
+            actual_hash, actual_size = hash_file(abs_path)
+            if actual_hash != entry.blob_hash or actual_size != entry.size:
+                # Avoid leaving a corrupted file in place.
+                try:
+                    abs_path.unlink()
+                except Exception:
+                    pass
+                raise ValueError(f"Blob hash mismatch for {path}")
             try:
                 if os.name != "nt":
                     abs_path.chmod(entry.mode)
@@ -538,12 +608,11 @@ class ZVCS:
                 if not self.blobs.exists_in_pack(b):
                     errors.append(f"missing blob in pack: {b.blob_hash} ({b.pack_name}:{b.entry_name})")
                     continue
-                data = self.blobs.get(b)
-                actual = sha256_bytes(data)
-                if actual != b.blob_hash:
-                    errors.append(f"hash mismatch: {b.blob_hash} != {actual}")
-                if len(data) != b.size:
-                    errors.append(f"size mismatch: {b.blob_hash} expected {b.size} got {len(data)}")
+                actual_hash, actual_size = self.blobs.hash_blob(b)
+                if actual_hash != b.blob_hash:
+                    errors.append(f"hash mismatch: {b.blob_hash} != {actual_hash}")
+                if actual_size != b.size:
+                    errors.append(f"size mismatch: {b.blob_hash} expected {b.size} got {actual_size}")
             except Exception as e:
                 errors.append(f"error reading {b.blob_hash}: {e}")
 
