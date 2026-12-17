@@ -1,0 +1,2 @@
+[console_scripts]
+zvcs = zvcs.cli:main
